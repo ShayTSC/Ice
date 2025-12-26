@@ -44,14 +44,12 @@ enum ScreenCapture {
     }
 
     /// Requests screen capture permissions.
+    ///
+    /// Uses `SCShareableContent` which requires screen capture permissions and triggers
+    /// a request if the user doesn't have them. This replaces `CGRequestScreenCaptureAccess()`
+    /// which was broken starting in macOS 15.
     static func requestPermissions() {
-        if #available(macOS 15.0, *) {
-            // CGRequestScreenCaptureAccess() is broken on macOS 15. SCShareableContent requires
-            // screen capture permissions, and triggers a request if the user doesn't have them.
-            SCShareableContent.getWithCompletionHandler { _, _ in }
-        } else {
-            CGRequestScreenCaptureAccess()
-        }
+        SCShareableContent.getWithCompletionHandler { _, _ in }
     }
 
     /// Captures a composite image of an array of windows.

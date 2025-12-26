@@ -107,15 +107,32 @@ struct WindowInfo {
 
     /// Creates a window with the given window identifier.
     init?(windowID: CGWindowID) {
+        // Try using CGWindowListCreateDescriptionFromArray first
         var pointer = UnsafeRawPointer(bitPattern: Int(windowID))
-        guard
-            let array = CFArrayCreate(kCFAllocatorDefault, &pointer, 1, nil),
-            let list = CGWindowListCreateDescriptionFromArray(array) as? [CFDictionary],
-            let dictionary = list.first
-        else {
+        if let array = CFArrayCreate(kCFAllocatorDefault, &pointer, 1, nil),
+           let list = CGWindowListCreateDescriptionFromArray(array) as? [CFDictionary],
+           let dictionary = list.first {
+            self.init(dictionary: dictionary)
+            return
+        }
+
+        // Fallback: Use CGWindowListCopyWindowInfo to find the window
+        // This provides better compatibility with macOS 26+
+        guard let windowList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [CFDictionary] else {
             return nil
         }
-        self.init(dictionary: dictionary)
+
+        for dictionary in windowList {
+            guard let info = dictionary as? [CFString: CFTypeRef],
+                  let wid = info[kCGWindowNumber] as? CGWindowID,
+                  wid == windowID else {
+                continue
+            }
+            self.init(dictionary: dictionary)
+            return
+        }
+
+        return nil
     }
 }
 

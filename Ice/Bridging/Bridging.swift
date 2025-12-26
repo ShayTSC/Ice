@@ -6,7 +6,15 @@
 import Cocoa
 
 /// A namespace for bridged functionality.
-enum Bridging { }
+enum Bridging {
+    /// A Boolean value that indicates whether the app is running on macOS 26 (Tahoe) or later.
+    static let isMacOS26OrLater: Bool = {
+        if #available(macOS 16.0, *) {
+            return true
+        }
+        return false
+    }()
+}
 
 // MARK: - CGSConnection
 
@@ -73,6 +81,11 @@ extension Bridging {
         let result = CGSGetWindowCount(CGSMainConnectionID(), 0, &count)
         if result != .success {
             Logger.bridging.error("CGSGetWindowCount failed with error \(result.logString)")
+            // Fallback: use CGWindowListCopyWindowInfo to count windows
+            if let windowList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] {
+                return windowList.count
+            }
+            return 0
         }
         return Int(count)
     }
@@ -82,12 +95,19 @@ extension Bridging {
         let result = CGSGetOnScreenWindowCount(CGSMainConnectionID(), 0, &count)
         if result != .success {
             Logger.bridging.error("CGSGetOnScreenWindowCount failed with error \(result.logString)")
+            // Fallback: use CGWindowListCopyWindowInfo to count on-screen windows
+            if let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] {
+                return windowList.count
+            }
+            return 0
         }
         return Int(count)
     }
 
     private static func getWindowList() -> [CGWindowID] {
         let windowCount = getWindowCount()
+        guard windowCount > 0 else { return [] }
+
         var list = [CGWindowID](repeating: 0, count: windowCount)
         var realCount: Int32 = 0
         let result = CGSGetWindowList(
@@ -99,13 +119,16 @@ extension Bridging {
         )
         guard result == .success else {
             Logger.bridging.error("CGSGetWindowList failed with error \(result.logString)")
-            return []
+            // Fallback: use CGWindowListCopyWindowInfo
+            return getWindowListFallback(onScreenOnly: false)
         }
         return [CGWindowID](list[..<Int(realCount)])
     }
 
     private static func getOnScreenWindowList() -> [CGWindowID] {
         let windowCount = getOnScreenWindowCount()
+        guard windowCount > 0 else { return [] }
+
         var list = [CGWindowID](repeating: 0, count: windowCount)
         var realCount: Int32 = 0
         let result = CGSGetOnScreenWindowList(
@@ -117,13 +140,16 @@ extension Bridging {
         )
         guard result == .success else {
             Logger.bridging.error("CGSGetOnScreenWindowList failed with error \(result.logString)")
-            return []
+            // Fallback: use CGWindowListCopyWindowInfo
+            return getWindowListFallback(onScreenOnly: true)
         }
         return [CGWindowID](list[..<Int(realCount)])
     }
 
     private static func getMenuBarWindowList() -> [CGWindowID] {
         let windowCount = getWindowCount()
+        guard windowCount > 0 else { return [] }
+
         var list = [CGWindowID](repeating: 0, count: windowCount)
         var realCount: Int32 = 0
         let result = CGSGetProcessMenuBarWindowList(
@@ -135,7 +161,8 @@ extension Bridging {
         )
         guard result == .success else {
             Logger.bridging.error("CGSGetProcessMenuBarWindowList failed with error \(result.logString)")
-            return []
+            // Fallback: use CGWindowListCopyWindowInfo and filter by window level
+            return getMenuBarWindowListFallback()
         }
         return [CGWindowID](list[..<Int(realCount)])
     }
@@ -143,6 +170,40 @@ extension Bridging {
     private static func getOnScreenMenuBarWindowList() -> [CGWindowID] {
         let onScreenList = Set(getOnScreenWindowList())
         return getMenuBarWindowList().filter(onScreenList.contains)
+    }
+
+    // MARK: - Fallback Methods Using Public APIs
+
+    /// Fallback method to get window list using CGWindowListCopyWindowInfo.
+    private static func getWindowListFallback(onScreenOnly: Bool) -> [CGWindowID] {
+        let option: CGWindowListOption = onScreenOnly ? [.optionOnScreenOnly] : [.optionAll]
+        guard let windowList = CGWindowListCopyWindowInfo(option, kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        return windowList.compactMap { info in
+            info[kCGWindowNumber as String] as? CGWindowID
+        }
+    }
+
+    /// Fallback method to get menu bar windows using CGWindowListCopyWindowInfo.
+    /// Filters windows by the status bar window level.
+    private static func getMenuBarWindowListFallback() -> [CGWindowID] {
+        guard let windowList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+
+        let menuBarLevel = CGWindowLevelForKey(.statusWindow)
+
+        return windowList.compactMap { info -> CGWindowID? in
+            guard
+                let windowID = info[kCGWindowNumber as String] as? CGWindowID,
+                let windowLevel = info[kCGWindowLayer as String] as? Int32,
+                windowLevel == menuBarLevel
+            else {
+                return nil
+            }
+            return windowID
+        }
     }
 }
 
@@ -258,15 +319,31 @@ extension Bridging {
     ///
     /// - Parameter pid: The Unix process identifier of the process to check.
     static func responsivity(for pid: pid_t) -> Responsivity {
-        var psn = ProcessSerialNumber()
-        let result = GetProcessForPID(pid, &psn)
-        guard result == noErr else {
-            Logger.bridging.error("GetProcessForPID failed with error \(result)")
+        // Use NSRunningApplication to check if the process is still running
+        guard let app = NSRunningApplication(processIdentifier: pid) else {
+            Logger.bridging.debug("No running application found for pid \(pid)")
             return .unknown
         }
-        if CGSEventIsAppUnresponsive(CGSMainConnectionID(), &psn) {
+
+        // If the app is terminated, it's not responsive
+        if app.isTerminated {
             return .unresponsive
         }
+
+        // Try to use the private CGSEventIsAppUnresponsive API with ProcessSerialNumber
+        // This API may not work on macOS 26+, so we fall back to assuming responsive
+        var psn = ProcessSerialNumber()
+        let result = GetProcessForPID(pid, &psn)
+        if result == noErr {
+            if CGSEventIsAppUnresponsive(CGSMainConnectionID(), &psn) {
+                return .unresponsive
+            }
+            return .responsive
+        }
+
+        // Fallback: If GetProcessForPID fails (deprecated API), assume responsive
+        // if the app is not terminated
+        Logger.bridging.debug("GetProcessForPID failed for pid \(pid), assuming responsive based on NSRunningApplication state")
         return .responsive
     }
 }
